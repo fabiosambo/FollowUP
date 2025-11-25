@@ -1,0 +1,148 @@
+import { ImportItem, ImportStatus } from '../types';
+import { differenceInCalendarDays, isValid, startOfDay } from 'date-fns';
+import * as XLSX from 'xlsx';
+
+// Local Storage Keys
+const SHIPPED_STORAGE_KEY = 'importflow_shipped_items';
+const EXCLUDED_STORAGE_KEY = 'importflow_excluded_items';
+
+interface StoredRecord {
+  date: string;
+}
+
+// --- Helper: Shipped Items ---
+const loadShippedMap = (): Record<string, StoredRecord> => {
+  try {
+    const stored = localStorage.getItem(SHIPPED_STORAGE_KEY);
+    return stored ? JSON.parse(stored) : {};
+  } catch (e) {
+    console.error("Failed to load shipped items", e);
+    return {};
+  }
+};
+
+export const saveShippedItem = (id: string) => {
+  const current = loadShippedMap();
+  current[id] = { date: new Date().toISOString() };
+  localStorage.setItem(SHIPPED_STORAGE_KEY, JSON.stringify(current));
+};
+
+export const removeShippedItem = (id: string) => {
+  const current = loadShippedMap();
+  if (current[id]) {
+    delete current[id];
+    localStorage.setItem(SHIPPED_STORAGE_KEY, JSON.stringify(current));
+  }
+};
+
+// --- Helper: Excluded Items ---
+const loadExcludedMap = (): Record<string, StoredRecord> => {
+  try {
+    const stored = localStorage.getItem(EXCLUDED_STORAGE_KEY);
+    return stored ? JSON.parse(stored) : {};
+  } catch (e) {
+    console.error("Failed to load excluded items", e);
+    return {};
+  }
+};
+
+export const saveExcludedItem = (id: string) => {
+  const current = loadExcludedMap();
+  current[id] = { date: new Date().toISOString() };
+  localStorage.setItem(EXCLUDED_STORAGE_KEY, JSON.stringify(current));
+};
+
+export const removeExcludedItem = (id: string) => {
+  const current = loadExcludedMap();
+  if (current[id]) {
+    delete current[id];
+    localStorage.setItem(EXCLUDED_STORAGE_KEY, JSON.stringify(current));
+  }
+};
+
+// --- Logic ---
+
+// Calculate status based on rules (Imported items only)
+export const calculateStatus = (daysDiff: number): ImportStatus => {
+  if (daysDiff < 0) return ImportStatus.ATRASADO;
+  if (daysDiff < 35) return ImportStatus.CRITICO; // Rule: 0 <= Days < 35
+  if (daysDiff <= 60) return ImportStatus.ALERTA; // Rule: 35 <= Days <= 60
+  return ImportStatus.PRODUCAO; // Rule: Days > 60
+};
+
+// Parse raw Excel data
+export const processExcelData = async (file: File): Promise<ImportItem[]> => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const data = e.target?.result;
+        const workbook = XLSX.read(data, { type: 'binary', cellDates: true });
+        const sheetName = workbook.SheetNames[0];
+        const sheet = workbook.Sheets[sheetName];
+        const jsonData = XLSX.utils.sheet_to_json(sheet);
+
+        const shippedMap = loadShippedMap();
+        const excludedMap = loadExcludedMap();
+        const today = startOfDay(new Date());
+
+        const processedItems: ImportItem[] = jsonData.map((row: any) => {
+          const poRaw = row['NUMERO_PO'];
+          // Identify National Items: PO is empty, null, or undefined
+          const isNational = poRaw === undefined || poRaw === null || String(poRaw).trim() === '';
+          
+          const po = isNational ? '' : poRaw;
+          const pc = row['NUMERO_PC'] || 'N/A';
+          
+          // Unique ID generation
+          const id = isNational ? `NAT-${pc}-${Math.random().toString(36).substr(2,5)}` : `${po}-${pc}`;
+
+          // Handle Date parsing
+          let necessDate = new Date();
+          if (row['NECESS_PC'] instanceof Date) {
+            necessDate = row['NECESS_PC'];
+          } else if (typeof row['NECESS_PC'] === 'string') {
+            necessDate = new Date(row['NECESS_PC']);
+          } else if (typeof row['NECESS_PC'] === 'number') {
+             necessDate = new Date((row['NECESS_PC'] - (25567 + 1))*86400*1000);
+          }
+
+          if (!isValid(necessDate)) {
+            necessDate = today;
+          }
+
+          const daysDiff = differenceInCalendarDays(necessDate, today);
+          
+          let status: ImportStatus;
+          
+          if (isNational) {
+             status = ImportStatus.NACIONAL;
+          } else {
+             // Logic for Imported Items
+             const isShipped = !!shippedMap[id];
+             status = isShipped ? ImportStatus.EMBARCADO : calculateStatus(daysDiff);
+          }
+
+          return {
+            id,
+            NUMERO_PO: po,
+            NUMERO_PC: pc,
+            NECESS_PC: necessDate,
+            RAZAO_FORNEC: row['RAZAO_FORNEC'] || '-',
+            DESCR_PROD: row['DESCR_PROD'] || '-',
+            VOLUME_PC: row['VOLUME_PC'] || '-',
+            DIAS_PARA_NECESS: daysDiff,
+            status: status,
+            DATA_CHECK_EMBARQUE: (!isNational && shippedMap[id]) ? shippedMap[id].date : undefined,
+            isExcluded: !!excludedMap[id]
+          };
+        });
+
+        resolve(processedItems);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    reader.readAsBinaryString(file);
+  });
+};
